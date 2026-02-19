@@ -20,6 +20,7 @@ from nautobot_ssot_luca_csv.diffsync.models import (
     TargetChildDeviceSSoTModel,
 )
 
+
 class LucaCsvRemoteAdapter(ArchiveParsingMixin, DeviceMappingMixin, P2PMappingMixin, PrefixMappingMixin, Adapter):
     """DiffSync adapter for Luca CSV."""
 
@@ -102,10 +103,33 @@ class LucaCsvRemoteAdapter(ArchiveParsingMixin, DeviceMappingMixin, P2PMappingMi
             )
         return parent_ingested_device_names
 
+    @staticmethod
+    def _parent_chassis_model_name(model_name: str | None) -> str | None:
+        """Return parent-column chassis model name, appending suffix when needed."""
+        if not isinstance(model_name, str):
+            return model_name
+        normalized = model_name.strip()
+        if not normalized:
+            return normalized
+        if normalized.lower().endswith(" chassis"):
+            return normalized
+        return f"{normalized} Chassis"
+
+    def _get_parent_column_device_hostnames(self, normalized_links: list[dict]) -> set[str]:
+        """Collect hostnames referenced as A_PARENT_DEVICE in normalized P2P rows."""
+        parent_device_names: set[str] = set()
+        for normalized_link in normalized_links:
+            parent_device_name = self._normalize_nullable_text(normalized_link.get("a_parent_device_name"))
+            if parent_device_name:
+                parent_device_names.add(parent_device_name)
+        return parent_device_names
+
     def load(self):
         """Load data from Luca CSV into SSoT models."""
         archive_bytes = self._read_archive_bytes()
         csv_members = self._read_csv_members_from_archive(archive_bytes)
+        parsed_p2p = self._parse_p2p_members(csv_members)
+        parent_column_device_hostnames = self._get_parent_column_device_hostnames(parsed_p2p["normalized_links"])
 
         device_member, device_sheet = self._get_member_by_basename(csv_members, adapter_constants.DEVICE_CSV_NAME)
         self._validate_required_columns(
@@ -125,6 +149,8 @@ class LucaCsvRemoteAdapter(ArchiveParsingMixin, DeviceMappingMixin, P2PMappingMi
             if model_kwargs is None:
                 skipped += 1
                 continue
+            if model_kwargs["name"] in parent_column_device_hostnames:
+                model_kwargs["device_type__model"] = self._parent_chassis_model_name(model_kwargs["device_type__model"])
             device_model = DeviceSSoTModel(**model_kwargs)
             self.add(device_model)
             loaded_device_names.add(device_model.name)
@@ -138,7 +164,6 @@ class LucaCsvRemoteAdapter(ArchiveParsingMixin, DeviceMappingMixin, P2PMappingMi
             if skipped:
                 self.job.logger.warning("Skipped %s device rows due to missing required values.", skipped)
 
-        parsed_p2p = self._parse_p2p_members(csv_members)
         parent_ingested_device_names = self._get_parent_ingested_device_names(loaded_device_models)
         loaded_child_devices = self._load_child_devices_from_links(
             normalized_links=parsed_p2p["normalized_links"],

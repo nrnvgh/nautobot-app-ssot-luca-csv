@@ -142,20 +142,140 @@ class P2PMappingMixin:
         loaded_device_models: dict[str, DeviceSSoTModel],
         parent_ingested_device_names: set[str],
     ) -> int:
-        """Create child devices for supported card-model flow."""
+        """Create child devices for supported parent-column and card-model flows."""
         self._parent_ingested_device_names = set(parent_ingested_device_names)
         self._card_child_device_names = set()
         loaded_children = 0
         skipped_incomplete_card_data = 0
-        skipped_explicit_parent_flow = 0
+        skipped_missing_parent_bay = 0
         skipped_missing_parent_mapping = 0
         skipped_parent_not_ingested = 0
         skipped_missing_parent_in_source_models = 0
         skipped_missing_manufacturer = 0
+        skipped_missing_child_model = 0
         skipped_already_present = 0
         child_with_parent_bay_mapping = 0
         parent_not_ingested_samples: list[str] = []
         for normalized_link in normalized_links:
+            explicit_parent_device_name = self._normalize_nullable_text(normalized_link.get("a_parent_device_name"))
+            explicit_parent_bay = self._normalize_nullable_text(normalized_link.get("a_parent_device_bay"))
+            if explicit_parent_device_name:
+                if not explicit_parent_bay:
+                    skipped_missing_parent_bay += 1
+                    if self.job:
+                        self.job.logger.warning(
+                            (
+                                "Skipping child-device row: skip_reason=missing_parent_bay "
+                                "child_device=%s parent_device=%s"
+                            ),
+                            normalized_link.get("a_device_name"),
+                            explicit_parent_device_name,
+                        )
+                    continue
+
+                child_device_name = self._normalize_nullable_text(normalized_link.get("a_device_name"))
+                if not child_device_name:
+                    skipped_missing_parent_mapping += 1
+                    if self.job:
+                        self.job.logger.warning(
+                            (
+                                "Skipping child-device row: skip_reason=missing_child_name_for_parent_flow "
+                                "parent_device=%s parent_bay=%s"
+                            ),
+                            explicit_parent_device_name,
+                            explicit_parent_bay,
+                        )
+                    continue
+
+                if explicit_parent_device_name not in self._parent_ingested_device_names:
+                    skipped_parent_not_ingested += 1
+                    if len(parent_not_ingested_samples) < 10:
+                        parent_not_ingested_samples.append(explicit_parent_device_name)
+                    if self.job:
+                        self.job.logger.warning(
+                            (
+                                "Skipping child-device row: skip_reason=parent_not_ingested "
+                                "parent_device=%s child_device=%s parent_bay=%s"
+                            ),
+                            explicit_parent_device_name,
+                            child_device_name,
+                            explicit_parent_bay,
+                        )
+                    continue
+
+                parent_device = loaded_device_models.get(explicit_parent_device_name)
+                if parent_device is None:
+                    skipped_missing_parent_in_source_models += 1
+                    if self.job:
+                        self.job.logger.warning(
+                            (
+                                "Skipping child-device row: skip_reason=missing_parent_mapping "
+                                "parent_device=%s child_device=%s parent_bay=%s"
+                            ),
+                            explicit_parent_device_name,
+                            child_device_name,
+                            explicit_parent_bay,
+                        )
+                    continue
+
+                if child_device_name in loaded_device_names:
+                    skipped_already_present += 1
+                    continue
+
+                child_manufacturer = parent_device.device_type__manufacturer__name
+                if not child_manufacturer:
+                    skipped_missing_manufacturer += 1
+                    if self.job:
+                        self.job.logger.warning(
+                            (
+                                "Skipping parent-column child device '%s' due to missing manufacturer context "
+                                "(parent=%s)."
+                            ),
+                            child_device_name,
+                            explicit_parent_device_name,
+                        )
+                    continue
+
+                parent_model = self._normalize_nullable_text(parent_device.device_type__model)
+                if not parent_model:
+                    skipped_missing_child_model += 1
+                    if self.job:
+                        self.job.logger.warning(
+                            (
+                                "Skipping parent-column child device '%s' due to missing parent model context "
+                                "(parent=%s)."
+                            ),
+                            child_device_name,
+                            explicit_parent_device_name,
+                        )
+                    continue
+                child_device_model_name = f"{parent_model.split()[0]} Node"
+
+                child_device_model = ChildDeviceSSoTModel(
+                    serial=f"{parent_device.serial}{adapter_constants.CHILD_DEVICE_NAME_SUFFIX}parent{explicit_parent_bay}",
+                    name=child_device_name,
+                    status__name=parent_device.status__name,
+                    role__name=parent_device.role__name,
+                    device_type__model=child_device_model_name,
+                    device_type__manufacturer__name=child_manufacturer,
+                    tenant__name=parent_device.tenant__name or adapter_constants.DEFAULT_TENANT,
+                    parent_bay__device__name=parent_device.name,
+                    parent_bay__name=explicit_parent_bay,
+                    location__name=parent_device.location__name,
+                    rack__name=None,
+                    rack__location__name=None,
+                    position=None,
+                    face="",
+                    example_custom_field=parent_device.example_custom_field,
+                )
+                child_with_parent_bay_mapping += 1
+                self.add(child_device_model)
+                loaded_device_names.add(child_device_name)
+                loaded_device_roles[child_device_name] = child_device_model.role__name
+                loaded_device_models[child_device_name] = child_device_model
+                loaded_children += 1
+                continue
+
             card_model = self._normalize_nullable_text(normalized_link.get("a_card_model"))
             card_slot = self._normalize_nullable_text(normalized_link.get("a_card_slot"))
             if bool(card_model) != bool(card_slot):
@@ -171,10 +291,6 @@ class P2PMappingMixin:
                         normalized_link.get("a_card_slot"),
                     )
             if not card_model or not card_slot:
-                continue
-
-            if self._normalize_nullable_text(normalized_link.get("a_parent_device_name")):
-                skipped_explicit_parent_flow += 1
                 continue
 
             parent_device_name = self._normalize_nullable_text(normalized_link.get("a_device_name"))
@@ -266,6 +382,34 @@ class P2PMappingMixin:
             loaded_device_models[child_device_name] = child_device_model
             self._card_child_device_names.add(child_device_name)
             loaded_children += 1
+
+        if self.job and (
+            skipped_missing_parent_bay
+            or skipped_incomplete_card_data
+            or skipped_missing_parent_mapping
+            or skipped_parent_not_ingested
+            or skipped_missing_parent_in_source_models
+            or skipped_missing_manufacturer
+            or skipped_missing_child_model
+            or skipped_already_present
+        ):
+            self.job.logger.info(
+                (
+                    "Child-device parse summary: loaded=%s missing_parent_bay=%s incomplete_card=%s "
+                    "missing_parent_mapping=%s parent_not_ingested=%s missing_parent_source_model=%s "
+                    "missing_manufacturer=%s missing_child_model=%s already_present=%s mapped_with_parent_bay=%s"
+                ),
+                loaded_children,
+                skipped_missing_parent_bay,
+                skipped_incomplete_card_data,
+                skipped_missing_parent_mapping,
+                skipped_parent_not_ingested,
+                skipped_missing_parent_in_source_models,
+                skipped_missing_manufacturer,
+                skipped_missing_child_model,
+                skipped_already_present,
+                child_with_parent_bay_mapping,
+            )
         return loaded_children
 
     @staticmethod

@@ -44,6 +44,49 @@ class DeviceSSoTModel(NautobotModel):
     ip_address: str | None = None
     example_custom_field: Annotated[str | None, CustomFieldAnnotation(key="my_example_custom_field")] = None
 
+    def update(self, attrs):
+        """Update a device, warning when rack placement constraints fail."""
+        try:
+            return super().update(attrs)
+        except Exception as exc:
+            error_text = str(exc)
+            placement_error_detected = (
+                "position" in error_text.lower()
+                and (
+                    "does not have sufficient space" in error_text.lower()
+                    or "occupied" in error_text.lower()
+                    or "doesn't exist" in error_text.lower()
+                )
+            )
+            if placement_error_detected:
+                try:
+                    job_logger = getattr(getattr(getattr(self, "adapter", None), "job", None), "logger", None)
+                    if job_logger is not None:
+                        job_logger.warning(
+                            (
+                                "Device placement update failed for serial=%s name=%s rack=%s position=%s face=%s; "
+                                "rack position is not available/valid: %s"
+                            ),
+                            getattr(self, "serial", None),
+                            attrs.get("name", getattr(self, "name", None)),
+                            getattr(self, "rack__name", None),
+                            attrs.get("position"),
+                            attrs.get("face"),
+                            error_text,
+                        )
+                except Exception:
+                    pass
+            should_retry_without_placement = (
+                "U" in error_text
+                and "occupied" in error_text
+                and "position" in error_text
+                and ("position" in attrs or "face" in attrs)
+            )
+            if should_retry_without_placement:
+                retry_attrs = {key: value for key, value in attrs.items() if key not in {"position", "face"}}
+                return super().update(retry_attrs)
+            raise
+
 
 class ChildDeviceSSoTModel(DeviceSSoTModel):
     """SSoT model for LUCA-derived child devices."""
